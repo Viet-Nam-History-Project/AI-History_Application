@@ -198,9 +198,8 @@ class PublishedContentRepository:
         self._lock = threading.Lock()
 
     def _read_bytes(self, location: str) -> bytes:
-        parsed = urlparse(location)
-        if parsed.scheme:
-            if parsed.scheme != "https":
+        if "://" in location:
+            if urlparse(location).scheme != "https":
                 raise ValueError("Published content URL must use HTTPS")
             with urlopen(location, timeout=6) as response:  # noqa: S310
                 data = response.read(8_000_001)
@@ -231,7 +230,7 @@ class PublishedContentRepository:
         )
 
     def _file_location(self, manifest_location: str, relative_url: str) -> str:
-        if urlparse(manifest_location).scheme:
+        if "://" in manifest_location:
             return urljoin(manifest_location, relative_url)
         return str(Path(manifest_location).parent / relative_url)
 
