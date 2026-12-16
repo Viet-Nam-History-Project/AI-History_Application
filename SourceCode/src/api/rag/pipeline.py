@@ -22,6 +22,68 @@ from .planner import UnifiedQueryPlanner
 from .verifier import SemanticEvidenceVerifier, should_verify
 
 
+_YEAR_RANGE = re.compile(
+    r"(?<!\w)([0-9]{4})\s*(?:[-‐‑‒–—−]|đến|tới|den|toi)\s*(?:năm\s+)?([0-9]{4})(?!\w)",
+    re.IGNORECASE,
+)
+_PERIOD_TITLE_PREFIX = re.compile(r"^(?:(?:cuoc|thoi ky|giai doan|khang chien) )+")
+
+
+def _period_suggestion_scopes(
+    plan: UnifiedPlan, question: str,
+) -> tuple[tuple[int, int], ...]:
+    for text in (question, plan.standalone_question, plan.date_range):
+        ranges = [(int(start), int(end)) for start, end in _YEAR_RANGE.findall(text)]
+        if ranges:
+            return tuple((min(start, end), max(start, end)) for start, end in ranges)
+    start = plan.year_start if plan.year_start is not None else plan.year_end
+    end = plan.year_end if plan.year_end is not None else plan.year_start
+    if start is not None and end is not None:
+        return ((start, end),)
+    return ()
+
+
+def _period_scope_overlap(
+    item: EvidenceItem, start: int, end: int, *, named: bool,
+) -> float | None:
+    item_start, item_end = item.year_start, item.year_end
+    if (item_start is not None and item_start > end) or (
+        item_end is not None and item_end < start
+    ):
+        return None
+    if item_start is None or item_end is None:
+        return 0.0 if named else None
+
+    overlap = min(end, item_end) - max(start, item_start)
+    if overlap < 0 or (
+        overlap == 0 and start < end and item_start < item_end
+    ):
+        # Two multi-year periods that only share a boundary year are adjacent.
+        return None
+    span = max(end, item_end) - min(start, item_start)
+    return (overlap + 1) / (span + 1)
+
+
+def _period_suggestion_rank(
+    item: EvidenceItem, scopes: tuple[tuple[int, int], ...], subjects: tuple[str, ...],
+) -> tuple[float, bool] | None:
+    title = normalize_search_key(item.heading)
+    short_title = _PERIOD_TITLE_PREFIX.sub("", title)
+    names = (title, short_title, normalize_search_key(item.published_content_id))
+    named = any(
+        f" {name} " in subject
+        for name in names if len(name.split()) >= 2
+        for subject in subjects
+    )
+    if not scopes:
+        return (0.0, named) if named else None
+    overlap = max((
+        score for start, end in scopes
+        if (score := _period_scope_overlap(item, start, end, named=named)) is not None
+    ), default=None)
+    return (overlap, named) if overlap is not None else None
+
+
 class GroundedRagPipeline:
     """Coordinate six stages; semantic decisions remain model-owned."""
 
@@ -72,6 +134,7 @@ class GroundedRagPipeline:
         answer: str,
         *,
         limit: int = 12,
+        question: str = "",
     ) -> list[ContentSuggestion]:
         """Build trusted in-app links from verified published-content hits."""
         if plan.suggestion_type == "none":
@@ -81,6 +144,20 @@ class GroundedRagPipeline:
         seen: set[str] = set()
         normalized_answer = answer.casefold()
         normalized_answer_key = normalize_search_key(answer)
+        period_ranks: dict[str, tuple[float, bool]] = {}
+        if plan.suggestion_type == "period":
+            scopes = _period_suggestion_scopes(plan, question)
+            subjects = tuple(
+                f" {normalize_search_key(text)} "
+                for text in (question, plan.standalone_question, plan.subject)
+            )
+            period_ranks = {
+                item.id: rank
+                for item in items
+                if item.published_content_type == "period"
+                and (rank := _period_suggestion_rank(item, scopes, subjects)) is not None
+            }
+            items = [item for item in items if item.id in period_ranks]
         person_titles_in_answer = {
             item.heading.casefold()
             for item in items
@@ -137,7 +214,10 @@ class GroundedRagPipeline:
             "period": 3,
         }.get(plan.suggestion_type, limit))
 
-        def suggestion_rank(value: EvidenceItem) -> tuple[int, int, int, float]:
+        def suggestion_rank(value: EvidenceItem) -> tuple[float, int, int, float]:
+            if value.id in period_ranks:
+                overlap, named = period_ranks[value.id]
+                return (-overlap, 0 if named else 1, 0 if value.id in selected else 1, -value.score)
             heading = value.heading.casefold()
             position = normalized_answer.find(heading) if heading else -1
             if value.published_content_type == "event":
@@ -375,24 +455,34 @@ class GroundedRagPipeline:
         suggestion_candidates = list(candidates)
         published = getattr(self.repository, "published", None)
         suggest = getattr(published, "suggest", None)
-        if callable(suggest) and plan.suggestion_type != "none":
-            try:
+        try:
+            suggestion_records = []
+            if plan.suggestion_type == "period":
+                list_periods = getattr(published, "list_periods", None)
+                if callable(list_periods):
+                    suggestion_records = list_periods()
+            elif callable(suggest) and plan.suggestion_type != "none":
                 suggestion_records = suggest(
                     plan.standalone_question,
                     answer,
                     plan.suggestion_type,
                     limit=24,
                 )
-            except Exception:
-                suggestion_records = []
+        except Exception:
+            suggestion_records = []
+        if suggestion_records:
             suggestion_by_id = {item.id: item for item in suggestion_candidates}
             for raw in suggestion_records:
                 item = EvidenceItem.from_record(raw)
                 if item is not None:
-                    suggestion_by_id[item.id] = item
+                    if plan.suggestion_type == "period":
+                        suggestion_by_id.setdefault(item.id, item)
+                    else:
+                        suggestion_by_id[item.id] = item
             suggestion_candidates = list(suggestion_by_id.values())
         content_suggestions = self._content_suggestions(
-            plan, suggestion_candidates, selection.evidence_ids, answer
+            plan, suggestion_candidates, selection.evidence_ids, answer,
+            question=request.question,
         )
         evidence_missing = [
             item.id for item in plan.requirements

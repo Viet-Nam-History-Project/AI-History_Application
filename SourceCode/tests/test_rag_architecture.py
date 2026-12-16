@@ -172,6 +172,82 @@ PROMPTS = {
 
 
 class UnifiedRagArchitectureTest(unittest.TestCase):
+    @staticmethod
+    def _period(slug, title, start=None, end=None):
+        return EvidenceItem(
+            slug, title, heading=title, score=0.99,
+            year_start=start, year_end=end,
+            published_content_path="periods.json",
+            published_content_id=slug,
+            published_content_type="period",
+        )
+
+    def test_period_suggestions_use_requested_years_and_exclude_boundary_periods(self):
+        plan = UnifiedPlan.from_dict({
+            "standaloneQuestion": "Tóm tắt thời kỳ kháng chiến",
+            "suggestionType": "period",
+            "yearStart": 1858,
+            "yearEnd": 1975,
+        }, "question")
+        against_france = self._period(
+            "chong-thuc-dan-phap", "Kháng chiến chống thực dân Pháp", 1858, 1954,
+        )
+        target = self._period(
+            "khang-chien-chong-my", "Cuộc kháng chiến chống Mỹ", 1954, 1975,
+        )
+        ancient = self._period(
+            "buoi-dau-dung-nuoc-va-giu-nuoc", "Buổi đầu dựng nước và giữ nước",
+        )
+        for question in (
+            "Tóm tắt giai đoạn 1954-1975",
+            "Tóm tắt giai đoạn 1954–1975",
+            "Tóm tắt từ năm 1954 đến năm 1975",
+        ):
+            with self.subTest(question=question):
+                suggestions = GroundedRagPipeline._content_suggestions(
+                    plan, [against_france, ancient, target], (against_france.id,),
+                    "Kháng chiến chống thực dân Pháp kết thúc vào năm 1954.",
+                    question=question,
+                )
+                self.assertEqual(
+                    [item.app_path for item in suggestions],
+                    ["/period-detail/khang-chien-chong-my"],
+                )
+
+    def test_period_suggestions_do_not_fill_slots_with_other_eras(self):
+        plan = UnifiedPlan.from_dict({
+            "standaloneQuestion": "Tóm tắt thời kỳ chống Mỹ",
+            "suggestionType": "period",
+        }, "question")
+        target = self._period("khang-chien-chong-my", "Cuộc kháng chiến chống Mỹ")
+        other = self._period("bao-ve-nen-doc-lap", "Bảo vệ nền độc lập")
+        answer = "Bảo vệ nền độc lập là bối cảnh chung."
+
+        suggestions = GroundedRagPipeline._content_suggestions(
+            plan, [other, target], (other.id,), answer,
+        )
+        self.assertEqual([item.title for item in suggestions], [target.heading])
+        self.assertEqual(
+            GroundedRagPipeline._content_suggestions(plan, [other], (other.id,), answer),
+            [],
+        )
+
+    def test_period_suggestions_allow_multiple_eras_in_requested_scope(self):
+        plan = UnifiedPlan.from_dict({
+            "standaloneQuestion": "Tóm tắt lịch sử Việt Nam trong khoảng này",
+            "suggestionType": "period",
+            "yearStart": 1945,
+            "yearEnd": 1975,
+        }, "question")
+        first = self._period("first", "Thời kỳ thứ nhất", 1930, 1954)
+        second = self._period("second", "Thời kỳ thứ hai", 1954, 1975)
+        later = self._period("later", "Thời kỳ thứ ba", 1975, 1990)
+
+        suggestions = GroundedRagPipeline._content_suggestions(
+            plan, [later, first, second], (later.id,), "Tóm tắt theo từng thời kỳ.",
+        )
+        self.assertEqual([item.title for item in suggestions], [second.heading, first.heading])
+
     def test_content_suggestion_uses_verified_firebase_path(self):
         plan = UnifiedPlan.from_dict({
             "standaloneQuestion": "Sự kiện A diễn ra khi nào?",

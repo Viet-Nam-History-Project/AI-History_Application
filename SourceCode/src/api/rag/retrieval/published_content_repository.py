@@ -391,6 +391,13 @@ class PublishedContentRepository:
         )
         return ranked[: max(1, int(limit))]
 
+    def list_periods(self) -> list[dict[str, Any]]:
+        """Return published period records for matching by title and date range."""
+        return [
+            dict(item) for item in self._records()
+            if item.get("publishedContentType") == "period"
+        ]
+
     def suggest(
         self,
         question: str,
